@@ -13,7 +13,9 @@ const repoRoot = resolve(scriptDir, "..");
 const docsRepoDir = resolve(process.env.DOCS_REPO_DIR ?? resolve(repoRoot, "vendor/docs"));
 const docsRepoUrl = process.env.DOCS_REPO_URL ?? "https://github.com/Xinyuan-LilyGO/documentation.git";
 const docsRepoBranch = process.env.DOCS_REPO_BRANCH ?? "master";
-const docsSparsePath = process.env.DOCS_SPARSE_PATH ?? "en/products";
+const docsSparsePaths = process.env.DOCS_SPARSE_PATH
+  ? [process.env.DOCS_SPARSE_PATH]
+  : ["en/products", "zh/products"];
 
 async function pathExists(path) {
   try {
@@ -25,13 +27,18 @@ async function pathExists(path) {
 }
 
 async function git(args) {
-  return execFileAsync("git", args, { maxBuffer: 1024 * 1024 * 20 });
+  return execFileAsync("git", args, {
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    timeout: 120_000,
+    maxBuffer: 1024 * 1024 * 20,
+  });
 }
 
 async function isGitCheckout(path) {
   try {
-    await git(["-C", path, "rev-parse", "--is-inside-work-tree"]);
-    return true;
+    // Do not change sparse checkout settings on a parent repository.
+    const { stdout } = await git(["-C", path, "rev-parse", "--show-prefix"]);
+    return stdout.trim() === "";
   } catch {
     return false;
   }
@@ -62,8 +69,9 @@ async function ensureDocsCheckout() {
 
 async function main() {
   await ensureDocsCheckout();
-  await git(["-C", docsRepoDir, "sparse-checkout", "set", docsSparsePath]);
-  await git(["-C", docsRepoDir, "pull", "--ff-only", "origin", docsRepoBranch]);
+  await git(["-C", docsRepoDir, "sparse-checkout", "set", "--", ...docsSparsePaths]);
+  // Computing a diffstat can fetch all changed image and PDF blobs in a partial clone.
+  await git(["-C", docsRepoDir, "pull", "--ff-only", "--no-stat", "origin", docsRepoBranch]);
   console.error(`[lilygo-docs] documentation updated in ${docsRepoDir}`);
 }
 

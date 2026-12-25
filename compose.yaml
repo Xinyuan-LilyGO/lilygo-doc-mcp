@@ -8,6 +8,7 @@ services:
       NODE_ENV: production
       PORT: "3000"
       DOCS_DIR: /app/vendor/docs/en/products
+      DOCS_SYNC_INTERVAL_MINUTES: ${DOCS_SYNC_INTERVAL_MINUTES:-360}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
     ports:
       - "${LILYGO_DOC_MCP_BIND_ADDRESS:-127.0.0.1}:${LILYGO_DOC_MCP_PORT:-3000}:3000"

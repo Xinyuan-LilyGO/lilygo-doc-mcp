@@ -4,7 +4,7 @@
 
 面向 [LILYGO](https://www.lilygo.cc) 产品文档的 MCP 服务器，通过[模型上下文协议（Model Context Protocol）](https://modelcontextprotocol.io)将 LILYGO 硬件文档以结构化工具的形式提供给大语言模型客户端。
 
-文档来自 [Xinyuan-LilyGO/documentation](https://github.com/Xinyuan-LilyGO/documentation) 的本地稀疏 Git 检出。运行时不调用 GitHub API，因此不受 API 速率限制；文档可通过 GitHub Webhook 自动保持更新。
+服务从 [Xinyuan-LilyGO/documentation](https://github.com/Xinyuan-LilyGO/documentation) 稀疏检出中英文文档。查询使用内存快照，GitHub Webhook 和可选的定时拉取负责更新。
 
 ## 在线服务
 
@@ -13,7 +13,7 @@
 | 端点 | 方法 | 说明 |
 |------|------|------|
 | [https://mcp.lilygotech.com/sse](https://mcp.lilygotech.com/sse) | `GET` | 供 MCP 客户端连接的 MCP SSE 端点。 |
-| [https://mcp.lilygotech.com/health](https://mcp.lilygotech.com/health) | `GET` | 健康检查端点，返回 `{ status, products }`。 |
+| [https://mcp.lilygotech.com/health](https://mcp.lilygotech.com/health) | `GET` | 健康检查端点，返回 `{ status, products, version, docs, sync }`。 |
 | [https://mcp.lilygotech.com/webhook](https://mcp.lilygotech.com/webhook) | `POST` | 用于更新文档检出的 GitHub Push Webhook。 |
 
 使用以下配置将 MCP 客户端连接到在线服务：
@@ -31,7 +31,7 @@
 
 SSE 传输会自动发布包含会话 ID 的 `https://mcp.lilygotech.com/messages?sessionId=...` 端点。该端点由 MCP 客户端管理，请勿手动配置或调用。
 
-Webhook URL 是公开的，但仅用于接收 GitHub 的 `POST` 请求。公开该端点前必须配置 `GITHUB_WEBHOOK_SECRET`，并在 GitHub Webhook 设置中使用相同的值；该变量为空时，服务器会跳过签名验证。
+服务器和 GitHub Webhook 必须使用相同的 `GITHUB_WEBHOOK_SECRET`。从 v1.1.0 起，此变量为空时禁用 Webhook 并返回 HTTP 503。签名验证失败时返回 HTTP 401。
 
 ## 架构
 
@@ -44,7 +44,7 @@ flowchart LR
         APP_REPO["Xinyuan-LilyGO/lilygo-doc-mcp"]
         ACTIONS["GitHub Actions<br/>测试、构建和部署"]
         GHCR["GitHub Container Registry<br/>latest 和 sha-* 镜像"]
-        DOCS_REPO["Xinyuan-LilyGO/documentation<br/>en/products"]
+        DOCS_REPO["Xinyuan-LilyGO/documentation<br/>en/products + zh/products"]
     end
 
     subgraph HOST["生产服务器"]
@@ -52,7 +52,7 @@ flowchart LR
         NPM["Nginx Proxy Manager<br/>mcp.lilygotech.com<br/>TLS、SSE 代理和限流"]
         subgraph CONTAINER["lilygo-doc-mcp 容器"]
             MCP["Node.js MCP 服务器"]
-            DOCS["文档稀疏检出<br/>vendor/docs/en/products"]
+            DOCS["文档稀疏检出<br/>vendor/docs/{en,zh}/products"]
         end
     end
 
@@ -85,9 +85,10 @@ cd lilygo-doc-mcp
 npm install
 npm run docs:init
 npm run build
+npm run docs:check
 ```
 
-`npm run docs:init` 只会将 `en/products` 文档子树克隆到 `vendor/docs`。
+使用 Node.js 22 和 Git。`npm run docs:init` 会将 `en/products` 和 `zh/products` 检出到 `vendor/docs`。`npm test` 使用本地样例和 HTTP 服务测试。构建后可执行 `npm run docs:check` 核对实际产品文档中的表格数量及典型 MCP 调用。
 
 如需使用其他文档检出目录，请在执行命令前设置 `DOCS_REPO_DIR`：
 
@@ -140,12 +141,18 @@ npm run docs:update
 GITHUB_WEBHOOK_SECRET=your-secret PORT=3000 npm start
 ```
 
-请勿在 `GITHUB_WEBHOOK_SECRET` 为空时公开 `/webhook`，因为服务器在未配置 Secret 时会跳过签名验证。
+HTTP 202 表示已接收事件。通过 `/health` 确认更新结果。更新过程中收到的多个推送会合并到下一次拉取。
 
 文档仓库每次 Push 后，服务器将：
 
 1. 运行 `node scripts/update-docs.mjs`。
 2. 重新加载内存中的产品缓存。产品分类会被自动发现。
+
+### 验证文档同步
+
+`GET /health` 返回服务版本 `version` 和主语言产品总数 `products`。`docs` 包含已加载的提交号 `commit`、提交时间 `committedAt`、加载时间 `loadedAt`、各语言产品总数，以及有规格表、引脚表和快速开始的产品数量。普通 Markdown 目录没有 Git 信息时，提交号和提交时间为 `null`。
+
+`sync.status` 的初始状态是 `idle`，后续取值为 `updating`、`ok` 或 `error`。`sync` 还记录最近的推送接收时间 `lastWebhookAt`、同步尝试时间 `lastAttemptAt`、成功时间 `lastSuccessAt` 和失败时间 `lastFailureAt`。更新失败时，所有会话继续使用上次成功加载的快照。建议单独监控 `sync.status`，并在文档推送后核对 `docs.commit`。
 
 ## 日志
 
@@ -161,23 +168,40 @@ docker logs -f lilygo-doc-mcp
 
 | 工具 | 说明 |
 |------|------|
-| `list_products` | 列出全部产品，并支持按系列、标签或关键字过滤。 |
-| `get_product` | 获取完整产品文档和编程指南，也可指定章节（overview、quickstart、features、parameters、pins、faq）。 |
-| `get_product_guide` | 获取独立的 `quick-start.md` 编程指南，包括 SDK 设置、依赖和代码示例。 |
-| `search_products` | 在产品页和编程指南中执行全文搜索，并返回按相关性排序的摘要。 |
+| `list_products` | 按系列、标签、关键字或完整的 `sku` 过滤产品。 |
+| `get_product` | 获取完整产品文档和编程指南，支持按章节查询（overview、quickstart、features、parameters、pins、faq、schematic、datasheets、software、changelog）。 |
+| `get_product_guide` | 优先读取独立的 `quick-start.md`，没有独立指南时读取产品页的快速开始章节。 |
+| `search_products` | 全文搜索产品页和编程指南，优先返回名称、目录名或 SKU 完全匹配的产品及摘要。 |
 | `get_product_specs` | 提取结构化规格，包括关键特性、参数表和引脚表。 |
+| `get_product_resources` | 获取 SKU、产品页、商店、原理图、数据手册和其他关联文件的链接。 |
+
+所有工具都支持 `language`（`en` 或 `zh`），默认使用主语言。搜索词或列表关键字包含汉字时优先查中文文档。明确指定的语言不可用时返回工具错误。产品查询支持名称、目录名或完整 SKU，SKU 忽略大小写。
+
+| 调用示例 | 用途 |
+|---|---|
+| `list_products({"sku":"H666"})` | 用 SKU 确认产品 |
+| `get_product_resources({"product":"K280","language":"zh"})` | 查看 T-Display CM0 中文资料链接 |
+| `get_product({"product":"t-glass-v3","section":"pins"})` | 查看引脚说明和映射表 |
+
+原有文本响应保留在 `content` 中。`structuredContent` 包含文档语言 `language` 和提交号 `revision`。目录和搜索结果数组分别位于 `products` 和 `results`。产品和指南查询会提供来源网址。资料链接包含 `title` 和 `url`，空数组表示该章节中没有匹配的链接。
+
+`get_product` 的 `section="quickstart"` 与 `get_product_guide` 使用相同的读取顺序。指定章节缺失或为空时返回 `isError: true`。解析器兼容新旧英文标题和中文标题。
+
+`get_product_specs` 将第一张规格表放在 `parameters` 中，其余规格表放在可选字段 `additionalParameterTables` 中。`pinTables` 包含引脚图章节的全部表格。遇到同名列时，最后一列保留原键名，前面的列会附上列号，例如 `LED (column 1)`。引脚表为空可能表示映射待核实或不适用。使用 `get_product` 的 `section="pins"` 可查看图示、共享总线及其他说明。
 
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `PORT` | `3000` | HTTP 服务器端口。 |
-| `GITHUB_WEBHOOK_SECRET` | _空_ | 用于签名验证的 GitHub Webhook Secret。未设置时跳过签名检查。 |
+| `GITHUB_WEBHOOK_SECRET` | _空_ | 用于签名验证的 GitHub Webhook Secret。未设置时禁用 Webhook。 |
 | `DOCS_DIR` | `vendor/docs/en/products` | 本地文档目录。 |
 | `DOCS_REPO_DIR` | `vendor/docs` | 本地文档 Git 检出目录，由 `docs:init`、`docs:update` 和 Webhook Push 更新。 |
 | `DOCS_REPO_URL` | `https://github.com/Xinyuan-LilyGO/documentation.git` | 文档仓库 URL。 |
 | `DOCS_REPO_BRANCH` | `master` | 文档仓库分支。 |
-| `DOCS_SPARSE_PATH` | `en/products` | 需要提供服务的稀疏检出路径。 |
+| `DOCS_SPARSE_PATH` | `en/products` 与 `zh/products` | 只需一个子目录时设置此项。主目录以显式设置的 `DOCS_DIR` 为准。 |
+| `DOCS_BASE_URL` | `https://wiki.lilygo.cc/` | 补全文档和资源链接所用的站点根地址。 |
+| `DOCS_SYNC_INTERVAL_MINUTES` | 本地 `0`，Compose `360` | 定时拉取的间隔分钟数。设为 0 时仅通过 Webhook 自动更新。 |
 
 ## Docker 部署
 
@@ -304,9 +328,11 @@ docker compose -f compose.yaml -f compose.npm.yaml up -d --wait
 | Forward Hostname / IP | `lilygo-doc-mcp` |
 | Forward Port | `3000` |
 
-在 NPM 中配置 SSL 证书并启用 Force SSL。为了保证长时间 SSE 连接可靠，在 Proxy Host 的 **Advanced** 配置中加入：
+在 NPM 中配置 SSL 证书并启用 Force SSL。在 Proxy Host 的 **Advanced** 中配置 Docker DNS 和 SSE 长连接。如果代理日志提示 `no resolver defined to resolve lilygo-doc-mcp`，请检查此处的解析器配置。
 
 ```nginx
+resolver 127.0.0.11 valid=30s;
+resolver_timeout 5s;
 proxy_buffering off;
 proxy_cache off;
 proxy_read_timeout 3600s;
@@ -375,7 +401,7 @@ docker compose -f compose.yaml -f compose.npm.yaml down
 
 ## GitHub Actions 部署
 
-`.github/workflows/deploy.yml` 工作流会在 Pull Request 中运行测试。代码推送到 `master` 后，工作流会运行测试，将 `latest` 和 `sha-*` 镜像发布到 GHCR，然后使用包含 `compose.npm.yaml` 的**方式二**将 `latest` 镜像部署到生产服务器。也可以通过 **Run workflow** 手动启动；请选择 `master` 分支以执行发布和部署任务。
+`.github/workflows/deploy.yml` 工作流会在 Pull Request 中运行测试。代码推送到 `master` 后，工作流会运行测试并检查真实文档，向 GHCR 发布带有版本号、`latest` 和 `sha-*` 标签的镜像，然后使用包含 `compose.npm.yaml` 的**方式二**将 `latest` 镜像部署到生产服务器。也可以在 `master` 分支通过 **Run workflow** 手动启动。
 
 ### GitHub Environment 配置
 

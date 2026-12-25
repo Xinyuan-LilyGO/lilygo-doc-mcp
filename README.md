@@ -4,7 +4,7 @@ English | [简体中文](README_CN.md)
 
 MCP server for [LILYGO](https://www.lilygo.cc) product documentation. Exposes LILYGO hardware docs as structured tools for LLM clients via the [Model Context Protocol](https://modelcontextprotocol.io).
 
-Documentation is served from a local sparse git checkout of [Xinyuan-LilyGO/documentation](https://github.com/Xinyuan-LilyGO/documentation). No runtime GitHub API calls — zero rate limit issues. Docs can stay up to date automatically via a GitHub webhook.
+Documentation is served from a local sparse git checkout of [Xinyuan-LilyGO/documentation](https://github.com/Xinyuan-LilyGO/documentation). Queries read an in-memory snapshot. A signed GitHub webhook and an optional scheduled pull keep the English and Chinese documentation current.
 
 ## Hosted service
 
@@ -13,7 +13,7 @@ The production service is available at these public endpoints:
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | [https://mcp.lilygotech.com/sse](https://mcp.lilygotech.com/sse) | `GET` | MCP SSE connection endpoint used by MCP clients. |
-| [https://mcp.lilygotech.com/health](https://mcp.lilygotech.com/health) | `GET` | Health endpoint returning `{ status, products }`. |
+| [https://mcp.lilygotech.com/health](https://mcp.lilygotech.com/health) | `GET` | Health endpoint returning `{ status, products, version, docs, sync }`. |
 | [https://mcp.lilygotech.com/webhook](https://mcp.lilygotech.com/webhook) | `POST` | GitHub push webhook used to update the documentation checkout. |
 
 Connect an MCP client to the hosted service with:
@@ -31,7 +31,7 @@ Connect an MCP client to the hosted service with:
 
 The SSE transport advertises a session-specific `https://mcp.lilygotech.com/messages?sessionId=...` endpoint automatically. MCP clients manage that endpoint; do not configure or call it manually.
 
-The webhook URL is public but accepts GitHub `POST` requests only. Configure `GITHUB_WEBHOOK_SECRET` and use the same value in the GitHub webhook settings before exposing it; when the variable is empty, signature verification is skipped.
+Set the same `GITHUB_WEBHOOK_SECRET` on the server and in GitHub. As of v1.1.0, an empty secret disables the webhook (HTTP 503). An invalid signature returns HTTP 401.
 
 ## Architecture
 
@@ -44,7 +44,7 @@ flowchart LR
         APP_REPO["Xinyuan-LilyGO/lilygo-doc-mcp"]
         ACTIONS["GitHub Actions<br/>test, build, and deploy"]
         GHCR["GitHub Container Registry<br/>latest and sha-* images"]
-        DOCS_REPO["Xinyuan-LilyGO/documentation<br/>en/products"]
+        DOCS_REPO["Xinyuan-LilyGO/documentation<br/>en/products + zh/products"]
     end
 
     subgraph HOST["Production server"]
@@ -52,7 +52,7 @@ flowchart LR
         NPM["Nginx Proxy Manager<br/>mcp.lilygotech.com<br/>TLS, SSE proxying, and limits"]
         subgraph CONTAINER["lilygo-doc-mcp container"]
             MCP["Node.js MCP server"]
-            DOCS["Sparse documentation checkout<br/>vendor/docs/en/products"]
+            DOCS["Sparse documentation checkout<br/>vendor/docs/{en,zh}/products"]
         end
     end
 
@@ -85,9 +85,10 @@ cd lilygo-doc-mcp
 npm install
 npm run docs:init
 npm run build
+npm run docs:check
 ```
 
-`npm run docs:init` clones only the `en/products` documentation subtree into `vendor/docs`.
+`npm run docs:init` checks out `en/products` and `zh/products` under `vendor/docs`. Use Node.js 22 and Git. Run `npm test` for local fixtures and HTTP tests. After building, `npm run docs:check` verifies the current LILYGO catalog, including table counts and representative MCP queries.
 
 To point at another docs checkout, set `DOCS_REPO_DIR` before running the command:
 
@@ -140,11 +141,17 @@ Start the server with the webhook secret:
 GITHUB_WEBHOOK_SECRET=your-secret PORT=3000 npm start
 ```
 
-Do not expose `/webhook` with an empty `GITHUB_WEBHOOK_SECRET`, because the server skips signature verification when no secret is configured.
+A 202 response acknowledges receipt. Check `/health` for the outcome. Concurrent pushes share one follow-up update.
 
 On every push to the documentation repo, the server will:
 1. Run `node scripts/update-docs.mjs`
 2. Reload the in-memory product cache. Product categories are discovered automatically.
+
+### Verify a refresh
+
+`GET /health` reports the running application `version`, primary catalog size in `products`, and the loaded `docs.commit`, `committedAt`, `loadedAt`, per-language counts and product counts with specification tables, pin tables and quick starts. Git metadata is null for a plain Markdown export.
+
+`sync.status` is `idle` before the first update, then `updating`, `ok` or `error`. Monitor `lastWebhookAt`, `lastAttemptAt`, `lastSuccessAt` and `lastFailureAt` under `sync`. A failed refresh keeps the last complete snapshot available, including for existing sessions. The service can be healthy while synchronization is failing. Check `sync.status` separately and compare `docs.commit` with the documentation repository after a push.
 
 ## Logging
 
@@ -160,23 +167,40 @@ docker logs -f lilygo-doc-mcp
 
 | Tool | Description |
 |------|-------------|
-| `list_products` | List all products, filter by series / tags / keyword |
-| `get_product` | Get full docs plus the programming guide, or a specific section (overview, quickstart, features, parameters, pins, faq) |
-| `get_product_guide` | Get the dedicated `quick-start.md` programming guide, including SDK setup, dependencies, and code examples |
-| `search_products` | Full-text search across product pages and programming guides with ranked excerpts |
+| `list_products` | Filter by series, tags, keyword or exact `sku` |
+| `get_product` | Get full docs plus the programming guide, or a specific section (overview, quickstart, features, parameters, pins, faq, schematic, datasheets, software, changelog) |
+| `get_product_guide` | Read `quick-start.md` when present, falling back to the product page's Quick Start section |
+| `search_products` | Search product pages and guides with excerpts, ranking exact product names, slugs and SKUs first |
 | `get_product_specs` | Extract structured specs: key features, parameter table, pin tables |
+| `get_product_resources` | Look up SKUs, the product page, shop, schematic and datasheet links, and related files |
+
+All tools accept `language` (`en` or `zh`). The default is the main catalog. Searches and list keywords containing Chinese characters select Chinese when available. An explicitly requested missing language returns a tool error. Product lookups accept a name, slug or exact SKU. SKU matching ignores case.
+
+| Example call | Use |
+|---|---|
+| `list_products({"sku":"H666"})` | Identify the product by SKU |
+| `get_product_resources({"product":"K280","language":"zh"})` | Read T-Display CM0 resource links |
+| `get_product({"product":"t-glass-v3","section":"pins"})` | Inspect pin mapping notes and tables |
+
+The original text responses are available in `content`. Machines can use `structuredContent`, which includes `language` and `revision`. Catalog and search arrays appear under `products` and `results`. Product and guide queries provide source URLs. Resource lists contain `title` and `url` fields. An empty list means there were no matching links in that section.
+
+`get_product` with `section="quickstart"` uses the same fallback as `get_product_guide`. A missing or empty section returns `isError: true`. The server recognizes current and legacy English headings as well as Chinese headings.
+
+`get_product_specs` returns the first specifications table in `parameters` and any remaining tables in the optional `additionalParameterTables`. It reads all tables under Pinout into `pinTables`. When headers repeat, the last column keeps the original key and earlier columns get a suffix such as `LED (column 1)`. An empty table list can mean a mapping is pending or inapplicable. Read `get_product` with `section="pins"` for diagrams, notes and shared-bus details.
 
 ## Environment variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3000` | HTTP server port |
-| `GITHUB_WEBHOOK_SECRET` | _(empty)_ | GitHub webhook secret for signature verification. If unset, signature check is skipped. |
+| `GITHUB_WEBHOOK_SECRET` | _(empty)_ | GitHub webhook secret for signature verification. If unset, the webhook is disabled. |
 | `DOCS_DIR` | `vendor/docs/en/products` | Path to local documentation directory |
 | `DOCS_REPO_DIR` | `vendor/docs` | Path to the local documentation git checkout updated by `docs:init`, `docs:update`, and webhook pushes |
 | `DOCS_REPO_URL` | `https://github.com/Xinyuan-LilyGO/documentation.git` | Documentation repository URL |
 | `DOCS_REPO_BRANCH` | `master` | Documentation repository branch |
-| `DOCS_SPARSE_PATH` | `en/products` | Sparse checkout path to serve |
+| `DOCS_SPARSE_PATH` | `en/products` and `zh/products` | Set this only to check out a single subtree. `DOCS_DIR` overrides the primary directory. |
+| `DOCS_BASE_URL` | `https://wiki.lilygo.cc/` | Site root for documentation and asset links |
+| `DOCS_SYNC_INTERVAL_MINUTES` | `0` locally, `360` with Compose | Periodic pull interval in minutes. Set to 0 to use only the webhook. |
 
 ## Docker deployment
 
@@ -303,9 +327,11 @@ Create an NPM Proxy Host with these forwarding settings:
 | Forward Hostname / IP | `lilygo-doc-mcp` |
 | Forward Port | `3000` |
 
-Configure the SSL certificate and Force SSL in NPM. For reliable long-lived SSE connections, add the following to the Proxy Host's **Advanced** configuration:
+Configure SSL and Force SSL in NPM. In the Proxy Host **Advanced** panel, use Docker DNS for the upstream hostname and disable SSE buffering. If the error log reports `no resolver defined to resolve lilygo-doc-mcp`, check the resolver here.
 
 ```nginx
+resolver 127.0.0.11 valid=30s;
+resolver_timeout 5s;
 proxy_buffering off;
 proxy_cache off;
 proxy_read_timeout 3600s;
@@ -374,7 +400,7 @@ docker compose -f compose.yaml -f compose.npm.yaml down
 
 ## GitHub Actions deployment
 
-The workflow in `.github/workflows/deploy.yml` runs tests for pull requests. A push to `master` runs the tests, publishes `latest` and `sha-*` images to GHCR, and deploys the `latest` image to the production server using **Option 2**, including `compose.npm.yaml`. It can also be started manually with **Run workflow**; select the `master` branch to run the publish and deploy jobs.
+The workflow in `.github/workflows/deploy.yml` runs tests for pull requests. A push to `master` runs the tests, publishes version, `latest` and `sha-*` image tags to GHCR, and deploys the `latest` image to the production server using **Option 2**, including `compose.npm.yaml`. It can also be started manually with **Run workflow**; select the `master` branch to run the publish and deploy jobs.
 
 ### GitHub environment configuration
 

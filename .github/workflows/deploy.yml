@@ -39,6 +39,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Verify live product documentation
+        run: npm run docs:init && npm run docs:check
+
   publish:
     name: Publish container image
     if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
@@ -59,6 +62,15 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Read application version and documentation revision
+        id: release
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          revision=$(git ls-remote --exit-code https://github.com/Xinyuan-LilyGO/documentation.git refs/heads/master | cut -f1)
+          test -n "$revision"
+          echo "docs=$revision" >> "$GITHUB_OUTPUT"
+
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -73,6 +85,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=latest
+            type=raw,value=${{ steps.release.outputs.version }}
             type=sha,prefix=sha-
 
       - name: Build and push image
@@ -80,6 +93,7 @@ jobs:
         with:
           context: .
           push: true
+          build-args: DOCS_REVISION=${{ steps.release.outputs.docs }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

@@ -21,13 +21,11 @@ RUN npm ci --omit=dev
 COPY --from=builder /app/dist ./dist
 COPY scripts/ ./scripts/
 
-# Clone only the en/products subtree to keep image size small
-RUN git clone --filter=blob:none --sparse --depth 1 \
-    https://github.com/Xinyuan-LilyGO/documentation.git vendor/docs && \
-    git -C vendor/docs sparse-checkout set en/products
+# In CI the upstream commit invalidates this layer when the documentation changes.
+ARG DOCS_REVISION
+RUN node scripts/update-docs.mjs && node scripts/check-docs.mjs
 
 ENV PORT=3000
-ENV DOCS_DIR=/app/vendor/docs/en/products
 
 EXPOSE 3000
 
