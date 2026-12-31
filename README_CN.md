@@ -12,11 +12,31 @@
 
 | 端点 | 方法 | 说明 |
 |------|------|------|
-| [https://mcp.lilygotech.com/sse](https://mcp.lilygotech.com/sse) | `GET` | 供 MCP 客户端连接的 MCP SSE 端点。 |
+| `https://mcp.lilygotech.com/mcp` | `POST` | 从 v1.2.0 起，供 Codex 等客户端通过 Streamable HTTP 直连。 |
+| `https://mcp.lilygotech.com/sse` | `GET`、`POST` | GET 保留传统 SSE 连接。已配置此地址的 Codex 也可以通过 POST 使用 Streamable HTTP。 |
 | [https://mcp.lilygotech.com/health](https://mcp.lilygotech.com/health) | `GET` | 健康检查端点，返回 `{ status, products, version, docs, sync }`。 |
 | [https://mcp.lilygotech.com/webhook](https://mcp.lilygotech.com/webhook) | `POST` | 用于更新文档检出的 GitHub Push Webhook。 |
 
-使用以下配置将 MCP 客户端连接到在线服务：
+### Codex
+
+选择 **Streamable HTTP**，填写 `https://mcp.lilygotech.com/mcp`，无需令牌或本地转接工具。首次通过命令行添加时可使用以下命令。
+
+```bash
+codex mcp add lilygo-docs --url https://mcp.lilygotech.com/mcp
+```
+
+也可以直接在 `~/.codex/config.toml` 中使用以下配置。如果已有 `lilygo-docs` 配置段，请替换原段落并重启 Codex。
+
+```toml
+[mcp_servers.lilygo-docs]
+url = "https://mcp.lilygotech.com/mcp"
+```
+
+在 Codex 中输入 `/mcp` 可查看 6 个工具。试着问「SKU H666 对应哪款开发板？」应返回 T-Deck。
+
+服务以 JSON 响应请求，收到通知后返回 HTTP 202。`/mcp` 不保存 HTTP 会话，也不单独推送事件，因此 GET 和 DELETE 会返回 405。用浏览器检查服务状态时，请访问 `/health`。
+
+### 传统 SSE 客户端
 
 ```json
 {
@@ -49,7 +69,7 @@ flowchart LR
 
     subgraph HOST["生产服务器"]
         COMPOSE["Docker Compose<br/>应用部署"]
-        NPM["Nginx Proxy Manager<br/>mcp.lilygotech.com<br/>TLS、SSE 代理和限流"]
+        NPM["Nginx Proxy Manager<br/>mcp.lilygotech.com<br/>TLS、HTTP 和 SSE 代理及限流"]
         subgraph CONTAINER["lilygo-doc-mcp 容器"]
             MCP["Node.js MCP 服务器"]
             DOCS["文档稀疏检出<br/>vendor/docs/{en,zh}/products"]
@@ -63,7 +83,8 @@ flowchart LR
     GHCR -->|"拉取镜像"| COMPOSE
     COMPOSE -->|"创建或更新"| MCP
 
-    CLIENT -->|"HTTPS：GET /sse、POST /messages"| NPM
+    CLIENT -->|"Streamable HTTP：POST /mcp 或 /sse"| NPM
+    CLIENT -->|"传统 SSE：GET /sse、POST /messages"| NPM
     MONITOR -->|"HTTPS：GET /health"| NPM
     DOCS_REPO -->|"HTTPS：将 Push 事件发送到 POST /webhook"| NPM
     NPM -->|"通过 npm_proxy 网络使用 HTTP"| MCP
@@ -103,6 +124,14 @@ PORT=3000 npm start
 ```
 
 ### 3. 连接 MCP 客户端
+
+Streamable HTTP 的本地地址为 `http://127.0.0.1:3000/mcp`。在 Codex 中使用不同的服务名即可保留在线配置。
+
+```bash
+codex mcp add lilygo-docs-local --url http://127.0.0.1:3000/mcp
+```
+
+传统 SSE 客户端可使用以下配置。
 
 ```json
 {
@@ -194,6 +223,7 @@ docker logs -f lilygo-doc-mcp
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `PORT` | `3000` | HTTP 服务器端口。 |
+| `MCP_ALLOWED_ORIGINS` | _空_ | 对携带 `Origin` 请求头的 Streamable HTTP 请求，仅允许此处列出的完整来源，多个来源用逗号分隔。默认仅接受 Codex 等不携带该请求头的客户端。 |
 | `GITHUB_WEBHOOK_SECRET` | _空_ | 用于签名验证的 GitHub Webhook Secret。未设置时禁用 Webhook。 |
 | `DOCS_DIR` | `vendor/docs/en/products` | 本地文档目录。 |
 | `DOCS_REPO_DIR` | `vendor/docs` | 本地文档 Git 检出目录，由 `docs:init`、`docs:update` 和 Webhook Push 更新。 |
@@ -342,19 +372,21 @@ proxy_send_timeout 3600s;
 推荐使用以下 NPM 全局配置限制 SSE 并发连接数和消息请求速率。将其保存到 NPM 安装目录下的 `data/nginx/custom/http.conf`，例如 `/opt/nginx-proxy-manager/data/nginx/custom/http.conf`：
 
 ```nginx
-map "$host:$uri" $mcp_sse_ip_key {
+map "$host:$request_method:$uri" $mcp_sse_ip_key {
     default "";
-    "mcp.lilygotech.com:/sse" $binary_remote_addr;
+    "mcp.lilygotech.com:GET:/sse" $binary_remote_addr;
 }
 
-map "$host:$uri" $mcp_sse_total_key {
+map "$host:$request_method:$uri" $mcp_sse_total_key {
     default "";
-    "mcp.lilygotech.com:/sse" $host;
+    "mcp.lilygotech.com:GET:/sse" $host;
 }
 
-map "$host:$uri" $mcp_message_key {
+map "$host:$request_method:$uri" $mcp_message_key {
     default "";
-    "mcp.lilygotech.com:/messages" $binary_remote_addr;
+    "mcp.lilygotech.com:POST:/mcp" $binary_remote_addr;
+    "mcp.lilygotech.com:POST:/sse" $binary_remote_addr;
+    "mcp.lilygotech.com:POST:/messages" $binary_remote_addr;
 }
 
 limit_conn_zone $mcp_sse_ip_key zone=mcp_sse_ip:10m;
@@ -369,9 +401,9 @@ limit_conn_status 429;
 limit_req_status 429;
 ```
 
-该配置允许每个客户端 IP 最多建立 10 个并发 `/sse` 连接，全部客户端合计最多建立 500 个 `/sse` 连接；每个客户端 IP 的 `/messages` 请求平均速率限制为每分钟 600 次，并允许最多 60 次突发请求。其他主机和路径会得到空的映射键，因此不会计入这些限制。
+该配置允许每个客户端 IP 最多建立 10 个并发 `GET /sse` 连接，全部客户端合计最多建立 500 个。`/mcp`、`/sse` 和 `/messages` 的 POST 请求共用每个 IP 每分钟 600 次的速率限制，允许最多 60 次突发请求。其他主机和路径会得到空的映射键，因此不会计入这些限制。
 
-如果使用其他域名，请在加载配置前替换全部三处 `mcp.lilygotech.com`。修改后验证并重新加载 NPM：
+如果使用其他域名，请在加载配置前替换所有 `mcp.lilygotech.com`。修改后验证并重新加载 NPM。
 
 ```bash
 cd /opt/nginx-proxy-manager

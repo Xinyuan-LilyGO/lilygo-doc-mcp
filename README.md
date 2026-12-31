@@ -12,11 +12,31 @@ The production service is available at these public endpoints:
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| [https://mcp.lilygotech.com/sse](https://mcp.lilygotech.com/sse) | `GET` | MCP SSE connection endpoint used by MCP clients. |
+| `https://mcp.lilygotech.com/mcp` | `POST` | Streamable HTTP for Codex and other MCP clients (v1.2.0+). |
+| `https://mcp.lilygotech.com/sse` | `GET`, `POST` | Legacy SSE via GET. Existing Codex configurations can also send Streamable HTTP POSTs here. |
 | [https://mcp.lilygotech.com/health](https://mcp.lilygotech.com/health) | `GET` | Health endpoint returning `{ status, products, version, docs, sync }`. |
 | [https://mcp.lilygotech.com/webhook](https://mcp.lilygotech.com/webhook) | `POST` | GitHub push webhook used to update the documentation checkout. |
 
-Connect an MCP client to the hosted service with:
+### Codex
+
+Choose **Streamable HTTP** and enter `https://mcp.lilygotech.com/mcp`. No token or local bridge is needed. To add a new server from the CLI, run the following command.
+
+```bash
+codex mcp add lilygo-docs --url https://mcp.lilygotech.com/mcp
+```
+
+Alternatively, use this entry in `~/.codex/config.toml`. Replace any previous `lilygo-docs` section and restart Codex.
+
+```toml
+[mcp_servers.lilygo-docs]
+url = "https://mcp.lilygotech.com/mcp"
+```
+
+Check `/mcp` in Codex for six tools. Try asking which board has SKU `H666`. The expected result is T-Deck.
+
+The server returns JSON for requests and HTTP 202 for notifications. It keeps no HTTP session and provides no separate event stream at `/mcp`, so GET and DELETE return 405. Use `GET /health` for a browser check.
+
+### Legacy SSE clients
 
 ```json
 {
@@ -49,7 +69,7 @@ flowchart LR
 
     subgraph HOST["Production server"]
         COMPOSE["Docker Compose<br/>application deployment"]
-        NPM["Nginx Proxy Manager<br/>mcp.lilygotech.com<br/>TLS, SSE proxying, and limits"]
+        NPM["Nginx Proxy Manager<br/>mcp.lilygotech.com<br/>TLS, HTTP and SSE proxying, and limits"]
         subgraph CONTAINER["lilygo-doc-mcp container"]
             MCP["Node.js MCP server"]
             DOCS["Sparse documentation checkout<br/>vendor/docs/{en,zh}/products"]
@@ -63,7 +83,8 @@ flowchart LR
     GHCR -->|"pull image"| COMPOSE
     COMPOSE -->|"create or update"| MCP
 
-    CLIENT -->|"HTTPS: GET /sse, POST /messages"| NPM
+    CLIENT -->|"Streamable HTTP: POST /mcp or /sse"| NPM
+    CLIENT -->|"Legacy SSE: GET /sse, POST /messages"| NPM
     MONITOR -->|"HTTPS: GET /health"| NPM
     DOCS_REPO -->|"HTTPS: push event to POST /webhook"| NPM
     NPM -->|"HTTP over npm_proxy"| MCP
@@ -103,6 +124,14 @@ PORT=3000 npm start
 ```
 
 ### 3. Connect your MCP client
+
+Use `http://127.0.0.1:3000/mcp` for Streamable HTTP. To keep the hosted connection, add the local server under a distinct name in Codex.
+
+```bash
+codex mcp add lilygo-docs-local --url http://127.0.0.1:3000/mcp
+```
+
+For a legacy SSE client, use the following configuration.
 
 ```json
 {
@@ -193,6 +222,7 @@ The original text responses are available in `content`. Machines can use `struct
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PORT` | `3000` | HTTP server port |
+| `MCP_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated exact origins allowed for Streamable HTTP requests with an `Origin` header. By default only requests without this header, such as Codex requests, are accepted. |
 | `GITHUB_WEBHOOK_SECRET` | _(empty)_ | GitHub webhook secret for signature verification. If unset, the webhook is disabled. |
 | `DOCS_DIR` | `vendor/docs/en/products` | Path to local documentation directory |
 | `DOCS_REPO_DIR` | `vendor/docs` | Path to the local documentation git checkout updated by `docs:init`, `docs:update`, and webhook pushes |
@@ -341,19 +371,21 @@ proxy_send_timeout 3600s;
 The following global NPM configuration is recommended for limiting concurrent SSE connections and message request rates. Save it as `data/nginx/custom/http.conf` inside the NPM installation (for example, `/opt/nginx-proxy-manager/data/nginx/custom/http.conf`):
 
 ```nginx
-map "$host:$uri" $mcp_sse_ip_key {
+map "$host:$request_method:$uri" $mcp_sse_ip_key {
     default "";
-    "mcp.lilygotech.com:/sse" $binary_remote_addr;
+    "mcp.lilygotech.com:GET:/sse" $binary_remote_addr;
 }
 
-map "$host:$uri" $mcp_sse_total_key {
+map "$host:$request_method:$uri" $mcp_sse_total_key {
     default "";
-    "mcp.lilygotech.com:/sse" $host;
+    "mcp.lilygotech.com:GET:/sse" $host;
 }
 
-map "$host:$uri" $mcp_message_key {
+map "$host:$request_method:$uri" $mcp_message_key {
     default "";
-    "mcp.lilygotech.com:/messages" $binary_remote_addr;
+    "mcp.lilygotech.com:POST:/mcp" $binary_remote_addr;
+    "mcp.lilygotech.com:POST:/sse" $binary_remote_addr;
+    "mcp.lilygotech.com:POST:/messages" $binary_remote_addr;
 }
 
 limit_conn_zone $mcp_sse_ip_key zone=mcp_sse_ip:10m;
@@ -368,9 +400,9 @@ limit_conn_status 429;
 limit_req_status 429;
 ```
 
-This configuration allows up to 10 concurrent `/sse` connections per client IP, 500 total `/sse` connections, and an average of 600 `/messages` requests per minute per client IP with a burst of 60. Requests for other hosts and paths use empty map keys and are not counted by these limits.
+This configuration allows up to 10 concurrent `GET /sse` connections per client IP and 500 in total. POST requests to `/mcp`, `/sse` and `/messages` share a limit of 600 requests per minute per client IP with a burst of 60. Requests for other hosts and paths use empty map keys and are not counted by these limits.
 
-If a different domain is used, replace all three occurrences of `mcp.lilygotech.com` before loading the configuration. Validate and reload NPM after changing it:
+If a different domain is used, replace all occurrences of `mcp.lilygotech.com` before loading the configuration. Validate and reload NPM after changing it.
 
 ```bash
 cd /opt/nginx-proxy-manager

@@ -8,6 +8,7 @@ import test from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createHttpServer, VERSION } from "../dist/index.js";
 
 async function start(t, webhookSecret, updateDocs) {
@@ -17,6 +18,7 @@ async function start(t, webhookSecret, updateDocs) {
   await mkdir(dir, { recursive: true });
   await writeFile(page, "## Overview\nOld snapshot");
   const http = await createHttpServer({
+    allowedOrigins: ["https://trusted.example"],
     docsDir, webhookSecret, intervalMinutes: 0, updateDocs: () => updateDocs(page),
   });
   http.listen(0, "127.0.0.1");
@@ -48,6 +50,66 @@ async function start(t, webhookSecret, updateDocs) {
   }
   return { health, send, settled, base };
 }
+
+test("Streamable HTTP discovers all tools and reads the latest catalog without a session", async t => {
+  const { base, send, settled } = await start(t, "secret", page => writeFile(page, "## Overview\nNew snapshot"));
+  const client = new Client({ name: "streamable-test", version: "1" });
+  t.after(() => client.close());
+  const transport = new StreamableHTTPClientTransport(new URL(base + "/mcp"));
+  await client.connect(transport);
+  assert.equal(client.getServerVersion().version, VERSION);
+  assert.equal(transport.sessionId, undefined);
+  assert.deepEqual((await client.listResources()).resources, []);
+  assert.deepEqual((await client.listResourceTemplates()).resourceTemplates, []);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(tool => tool.name).sort(), [
+    "get_product", "get_product_guide", "get_product_resources",
+    "get_product_specs", "list_products", "search_products",
+  ]);
+  const read = () => client.callTool({
+    name: "get_product", arguments: { product: "sample", section: "overview" },
+  });
+  const [first, list] = await Promise.all([read(), client.callTool({ name: "list_products", arguments: {} })]);
+  assert.match(first.content[0].text, /Old snapshot/);
+  assert.equal(list.structuredContent.products[0].product, "sample");
+  assert.equal(await send("secret"), 202);
+  assert.equal((await settled()).sync.status, "ok");
+  assert.match((await read()).content[0].text, /New snapshot/);
+});
+
+test("Streamable HTTP accepts POSTs on both URLs and rejects untrusted origins", async t => {
+  const { base } = await start(t, "");
+  for (const path of ["/mcp", "/sse"]) {
+    const post = (body, headers = {}) => fetch(base + path, {
+      method: "POST",
+      headers: { Accept: "application/json, text/event-stream", "Content-Type": "application/json", ...headers },
+      body: JSON.stringify({ jsonrpc: "2.0", ...body }),
+    });
+    const ping = { id: 1, method: "ping" };
+    assert.equal((await post(ping, { Origin: "https://untrusted.example" })).status, 403);
+    assert.equal((await post(ping, { Accept: "application/json" })).status, 406);
+    const response = await post(ping, { Origin: "https://trusted.example" });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /^application\/json/);
+    assert.deepEqual(await response.json(), { jsonrpc: "2.0", id: 1, result: {} });
+    const notification = await post({ method: "notifications/initialized" });
+    assert.equal(notification.status, 202);
+    assert.equal(await notification.text(), "");
+  }
+  for (const method of ["GET", "DELETE"]) {
+    const response = await fetch(base + "/mcp", { method, headers: { Accept: "text/event-stream" } });
+    assert.equal(response.status, 405);
+    assert.equal(response.headers.get("allow"), "POST");
+  }
+});
+
+test("a Codex metadata probe on the legacy URL does not open an SSE connection", async t => {
+  const { base } = await start(t, "");
+  const response = await fetch(base + "/sse", {
+    headers: { Accept: "*/*", "MCP-Protocol-Version": "2024-11-05" },
+  });
+  assert.equal(response.status, 406);
+});
 
 test("the webhook is disabled when the secret is empty", async t => {
   const { send } = await start(t, "", () => assert.fail("unexpected update"));

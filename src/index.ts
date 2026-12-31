@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { execFile } from "node:child_process";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -27,7 +28,8 @@ export const DOCS_DIR = process.env.DOCS_DIR ?? (
 );
 
 export function createMcpServer(source: string | (() => Promise<Catalog>) = DOCS_DIR): McpServer {
-  const server = new McpServer({ name: "lilygo-docs", version: VERSION });
+  // Codex also lists resources and templates during discovery. Both lists are empty.
+  const server = new McpServer({ name: "lilygo-docs", version: VERSION }, { capabilities: { resources: {} } });
   let initial: Promise<Catalog> | undefined;
   registerTools(server, typeof source === "string" ? () => initial ??= loadCatalog(source) : source);
   return server;
@@ -60,6 +62,7 @@ async function readBody(req: IncomingMessage): Promise<Buffer | null> {
 
 interface ServerOptions {
   docsDir?: string;
+  allowedOrigins?: string[];
   webhookSecret?: string;
   intervalMinutes?: number;
   updateDocs?: () => Promise<void>;
@@ -67,6 +70,7 @@ interface ServerOptions {
 
 export async function createHttpServer({
   docsDir = DOCS_DIR,
+  allowedOrigins = (process.env.MCP_ALLOWED_ORIGINS ?? "").split(",").map(s => s.trim()).filter(Boolean),
   webhookSecret = process.env.GITHUB_WEBHOOK_SECRET ?? "",
   intervalMinutes = Number(process.env.DOCS_SYNC_INTERVAL_MINUTES ?? 0),
   updateDocs = pullDocsUpdate,
@@ -151,7 +155,37 @@ export async function createHttpServer({
         }
         return;
       }
+      // Also accept Streamable HTTP POSTs from Codex configurations using the old URL.
+      if (url.pathname === "/mcp" || (url.pathname === "/sse" && req.method === "POST")) {
+        const origin = req.headers.origin;
+        if (origin !== undefined && !allowedOrigins.includes(origin)) {
+          res.writeHead(403).end("Forbidden origin");
+          return;
+        }
+        if (req.method !== "POST") {
+          res.writeHead(405, { Allow: "POST" }).end("Method not allowed");
+          return;
+        }
+        // Only the catalog is shared. Stateless transports must be fresh for each request.
+        const server = createMcpServer(async () => catalog);
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableJsonResponse: true,
+        });
+        try {
+          await server.connect(transport);
+          await transport.handleRequest(req, res);
+        } finally {
+          await server.close();
+        }
+        return;
+      }
       if (url.pathname === "/sse" && req.method === "GET") {
+        // A versioned metadata probe (e.g. Codex checking for OAuth) must not open a long-lived stream.
+        if (req.headers["mcp-protocol-version"] && !req.headers.accept?.includes("text/event-stream")) {
+          res.writeHead(406).end("Expected Accept: text/event-stream");
+          return;
+        }
         const transport = new SSEServerTransport("/messages", res);
         const server = createMcpServer(async () => catalog);
         sessions.set(transport.sessionId, transport);
@@ -193,7 +227,7 @@ export async function startServer(): Promise<void> {
   const port = Number(process.env.PORT ?? 3000);
   const http = await createHttpServer();
   http.listen(port, () => {
-    console.error(`[lilygo-docs] v${VERSION} listening on port ${port} (/sse, /health, /webhook)`);
+    console.error(`[lilygo-docs] v${VERSION} listening on port ${port} (/mcp, /sse, /messages, /health, /webhook)`);
   });
 }
 
